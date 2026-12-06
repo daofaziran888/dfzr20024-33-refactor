@@ -44,9 +44,17 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
-    def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    def create_entry(
+        self,
+        values: dict[str, Any],
+        extra: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
         with store.edit(self.MODULE):
-            return self._create_entry(values)
+            entry, missing = self._create_entry(values)
+            # 关联依据等附加标记写在同一条记录、同一事务里，不改变字段与校验。
+            if entry is not None and extra:
+                entry.update({key: value for key, value in extra.items() if value is not None})
+            return entry, missing
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         missing = [
@@ -67,6 +75,49 @@ class BaseModuleService:
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
             return self._run_action(entry_id, action)
+
+    def run_action_tracked(
+        self,
+        entry_id: int,
+        action: str,
+        request_id: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None, bool]:
+        """统一动作入口：幂等回查 + 状态流转 + 回执台账。
+
+        返回 (entry, message, receipt, replayed)。
+        带相同 request_id 的重复请求直接返回原回执，不再重复办理；
+        首次执行时回执与状态变更在同一事务内落库，序号即真实生效次序。
+        """
+        request_id = request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
+
+        if request_id:
+            prior = store.get_receipt_by_request(request_id)
+            if (
+                prior is not None
+                and prior["module"] == self.MODULE
+                and int(prior["entry_id"]) == int(entry_id)
+                and prior["action"] == action
+            ):
+                # 命中丢失响应后的重放/回查：回执里的条目快照就是当时的真实结果。
+                replayed_entry = prior["entry"] if prior["ok"] else None
+                return replayed_entry, prior["message"], prior, True
+
+        with store.edit(self.MODULE):
+            before = store.find(self.MODULE, entry_id)
+            status_before = before.get("status") if before else None
+            entry, message = self._run_action(entry_id, action)
+            receipt = store.insert_receipt(
+                module=self.MODULE,
+                entry_id=entry_id,
+                action=action,
+                ok=entry is not None,
+                message=message,
+                status_before=status_before,
+                status_after=(entry or {}).get("status"),
+                entry_snapshot=entry,
+                request_id=request_id,
+            )
+            return entry, message, receipt, False
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)

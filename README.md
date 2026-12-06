@@ -77,3 +77,34 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 动作回执与跨模块依据核对
+
+专家鉴定（`expert`）与编目扩展（`catalog`）共用同一套登记、动作与刷新编排
+（`frontend/src/composables/useWorkbench.ts` + `frontend/src/state/actionRegistry.ts`）：
+
+- 每次动作请求携带客户端生成的 `request_id`；后端在状态变更的同一事务内写入
+  只增不改的 `action_receipts` 台账，回执含全局单调 `seq`（真实生效次序）、
+  模块、实际记录编号、动作名称、成功与否、状态前后值、条目快照与时间。
+- 相同 `request_id` 的重复请求直接返回原回执（`replayed: true`），不重复办理；
+  响应丢失后前端凭 `request_id` 回查，路由切换/整页刷新后未决意图从
+  localStorage 恢复并继续回查。
+- 动作成功后的列表刷新是独立步骤：刷新失败只报刷新告警，已确认动作与回执保留，
+  不会自动重发；业务 `ok: false` 仍展示服务端真实拒绝原因。
+- 动作状态按 `模块::记录编号::动作` 隔离，专家页与编目页即使存在相同编号记录，
+  也不共享轨道、错误提示或确认结果。
+
+查询与核对接口（均为新增、向后兼容）：
+
+```text
+GET /api/action-receipts?module=expert&entry_id=2&action=提交确认
+GET /api/action-receipts/by-request/{request_id}
+GET /api/cross/linkage?module=catalog&entry_id=3
+```
+
+`/api/cross/linkage` 按同一古籍编号汇总鉴定单、编目条目与全部回执，
+给出第一次确认是否实际生效、撤回与确认的先后次序、
+`can_continue_on_original_basis` / `need_supplementary_appraisal` 结论，
+以及可复查的鉴定确认回执和接续核对项（`check_items`）。
+工作台每行的「办理回执 / 回查」弹窗展示该记录的完整动作时间线，
+专家与编目页面还会展示上述跨模块依据核对面板。

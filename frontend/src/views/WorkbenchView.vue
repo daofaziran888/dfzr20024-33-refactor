@@ -37,6 +37,28 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <div
+      v-if="notice"
+      class="notice-bar"
+      :class="`notice-${notice.kind}`"
+      data-testid="action-notice"
+      :data-kind="notice.kind"
+      role="status"
+    >
+      <span class="notice-text" data-testid="action-notice-text">{{ notice.text }}</span>
+      <button
+        class="link"
+        type="button"
+        data-testid="notice-view-receipt"
+        @click="openReceiptById(notice.entryId)"
+      >
+        查看办理回执
+      </button>
+      <button class="link notice-close" type="button" data-testid="notice-dismiss" @click="dismissNotice">
+        知道了
+      </button>
+    </div>
+
     <div class="table-scroll"><table class="data-table">
       <thead>
         <tr>
@@ -48,18 +70,61 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+          <td>
+            <span class="status-pill" :data-testid="`row-status-${row.id}`">{{ row.status }}</span>
+          </td>
           <td class="row-actions">
+            <div class="action-buttons">
+              <button
+                v-for="action in meta.actions"
+                :key="action"
+                class="link action-btn"
+                type="button"
+                :data-testid="`action-${row.id}-${action}`"
+                :disabled="isActionRunning(Number(row.id), action)"
+                @click="runAction(action, row)"
+              >
+                {{ action }}
+              </button>
+            </div>
             <button
-              v-for="action in meta.actions"
-              :key="action"
-              class="link"
+              class="link receipt-link"
               type="button"
-              :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
+              :data-testid="`receipts-${row.id}`"
+              @click="openReceipts(row)"
             >
-              {{ action }}
+              办理回执 / 回查
             </button>
+            <div class="track-list" :data-testid="`action-tracks-${row.id}`">
+              <p
+                v-for="track in tracksForRow(row)"
+                :key="track.key"
+                class="track-line"
+                :class="`track-${track.phase}`"
+                :data-testid="`action-track-${row.id}-${track.action}`"
+                :data-phase="track.phase"
+              >
+                <span class="track-action">{{ track.action }}</span>
+                <span class="track-body">
+                  <span class="track-message">{{ track.message || track.transportError || '处理中…' }}</span>
+                  <span v-if="track.receiptId" class="track-receipt-id">回执 {{ track.receiptId }}</span>
+                  <span v-if="track.phase === 'unknown' && track.reconcileError" class="track-reconcile-error">{{ track.reconcileError }}</span>
+                  <span v-if="track.refreshOk === false && track.refreshMessage" class="track-refresh-warn">
+                    刷新未完成：{{ track.refreshMessage }}（动作已生效，无需重办）
+                  </span>
+                </span>
+                <button
+                  v-if="track.phase === 'unknown'"
+                  class="link track-recheck"
+                  type="button"
+                  :data-testid="`recheck-${row.id}-${track.action}`"
+                  :disabled="recheckingKey === track.key"
+                  @click="recheckTrack(track)"
+                >
+                  {{ recheckingKey === track.key ? '回查中…' : '回查回执' }}
+                </button>
+              </p>
+            </div>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -78,7 +143,7 @@
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
         <div class="page-actions">
-          <button class="btn" type="button" @click="showCreate = false">取消</button>
+          <button class="btn" type="button" data-testid="create-cancel" @click="closeCreate">取消</button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
           </button>
@@ -86,109 +151,54 @@
       </form>
     </div>
 
+    <ReceiptDialog
+      v-if="receiptRow"
+      :module-key="meta.key"
+      :row="receiptRow"
+      @close="closeReceipts"
+    />
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="page-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-
-import {
-  createEntry,
-  downloadEntries,
-  listEntries,
-  moduleMeta,
-  runAction as applyAction,
-} from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import ReceiptDialog from '@/components/ReceiptDialog.vue'
+import { useWorkbench } from '@/composables/useWorkbench'
 
 const props = defineProps<{ moduleKey: string }>()
-const meta = moduleMeta(props.moduleKey)
-const rows = ref<EntryRow[]>([])
-const total = ref(0)
-const errorMessage = ref('')
-const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
-const showCreate = ref(false)
-const creating = ref(false)
-const createValues = ref<Record<string, string>>({})
-const stats = computed(() => [
-  { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
-  },
-])
-const statusSummary = computed(() =>
-  meta.statuses.map((status) => ({
-    status,
-    count: rows.value.filter((row) => String(row.status) === status).length,
-  })),
-)
 
-function resetFilters() {
-  filters.value = {}
-  void reload()
-}
-
-async function exportRows() {
-  errorMessage.value = ''
-  try {
-    await downloadEntries(meta.key, filters.value)
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '导出失败'
-  }
-}
-
-function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
-  errorMessage.value = ''
-  showCreate.value = true
-}
-
-async function submitCreate() {
-  creating.value = true
-  errorMessage.value = ''
-  try {
-    const result = await createEntry(meta.key, createValues.value)
-    if (!result.ok) throw new Error(result.message)
-    showCreate.value = false
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '登记失败'
-  } finally {
-    creating.value = false
-  }
-}
-
-async function runAction(action: string, row: EntryRow) {
-  errorMessage.value = ''
-  try {
-    const result = await applyAction(meta.key, Number(row.id), action)
-    if (!result.ok) throw new Error(result.message)
-    await reload()
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '操作失败'
-  }
-}
-
-let requestNumber = 0
-async function reload() {
-  const current = ++requestNumber
-  errorMessage.value = ''
-  try {
-    const payload = await listEntries(meta.key, filters.value)
-    if (current !== requestNumber) return
-    rows.value = payload.items
-    total.value = payload.total
-  } catch (error) {
-    if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
-  }
-}
-
-onMounted(reload)
+const {
+  meta,
+  rows,
+  total,
+  filters,
+  filterFields,
+  showCreate,
+  creating,
+  createValues,
+  receiptRow,
+  recheckingKey,
+  errorMessage,
+  notice,
+  stats,
+  statusSummary,
+  resetFilters,
+  exportRows,
+  openCreate,
+  closeCreate,
+  submitCreate,
+  reload,
+  runAction,
+  openReceipts,
+  openReceiptById,
+  closeReceipts,
+  dismissNotice,
+  tracksForRow,
+  isActionRunning,
+  recheckTrack,
+} = useWorkbench(props.moduleKey)
 </script>

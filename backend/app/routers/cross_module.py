@@ -1,10 +1,11 @@
 """跨模块路由：dag-graph、job-timeline、模糊匹配等横向功能。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from app.services.book import BookService
 from app.services.lend import LendService
+from app.services.linkage import build_linkage
 from app.services.publish import PublishService
 from app.services.restore import RestoreService
 from app.services.transcript import TranscriptService
@@ -62,3 +63,15 @@ def cross_snapshot():
             "abnormal": sum(1 for r in rows if r.get("abnormal")),
         }
     return {"modules": modules}
+
+
+@router.get("/cross/linkage")
+def cross_linkage(
+    module: str = Query(..., description="来源页面模块 key：expert 或 catalog"),
+    entry_id: int = Query(..., description="来源页面的实际记录编号"),
+):
+    """专家鉴定 ↔ 编目扩展 依据核对：回查第一次确认回执并给出接续核对项。"""
+    linkage = build_linkage(module, entry_id)
+    if linkage is None:
+        raise HTTPException(status_code=404, detail=f"模块 {module} 的记录 {entry_id} 不存在")
+    return linkage
